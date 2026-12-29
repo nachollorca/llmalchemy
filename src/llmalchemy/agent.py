@@ -1,9 +1,10 @@
 """Contains the agentic loop and related utils."""
 
-from collections.abc import Generator, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import asdict, dataclass
 from enum import StrEnum
+from math import isfinite
 from pathlib import Path
 from typing import Any, cast
 
@@ -11,7 +12,8 @@ from lmdk import Message, ThinkingEffort, UserMessage, complete
 from pydantic import BaseModel, Field, create_model
 from sqlalchemy.orm import DeclarativeBase, Session
 
-from .code import execute, validate
+from ._worker import worker
+from .code import validate
 from .context import render
 from .database import (
     TableChanges,
@@ -193,15 +195,15 @@ def run(
     referenceable_tables: list[str] | None = None,
     prompt_extension: str | None = None,
     timeout: float | None = None,
-) -> Iterator[Event]:
+) -> Generator[Event]:
     """Execute the agentic loop.
 
     An intermediate turn is one where the assistant message requests to run ``.code``.
     The loop ends as soon as the assistant responds without code. Turn is returned to user.
 
     Args:
-        session: SQLAlchemy session the agent's code reads and writes. Rolled back
-            when the run ends, so only committed changes survive it.
+        session: Dedicated, clean SQLite session. Only committed changes survive
+            the run, including when the worker times out.
         messages: Conversation history; new messages are appended in place.
         base: SQLAlchemy declarative base that defines the db schema.
         model: Model identifier forwarded to ``complete()``.
@@ -222,12 +224,15 @@ def run(
         prompt_extension: Free text appended verbatim at the very end of
             the system instruction, after the default template. Defaults to
             ``None`` (nothing appended).
-        timeout: Wall-clock seconds each generated code block may run before
-            it is abandoned.
+        timeout: Seconds per generated block (default 30). A timeout ends the run.
+            Trusted parent-side tools must enforce their own I/O deadlines.
 
     Yields:
         ``Event``: system instruction, loop signals, and conversation messages.
     """
+    timeout = 30.0 if timeout is None else timeout
+    if not isfinite(timeout) or timeout <= 0:
+        raise ValueError("timeout must be a positive finite number")
     with _run_span(model):
         yield from _run(
             session,
@@ -245,6 +250,27 @@ def run(
         )
 
 
+def _step(
+    code: str,
+    allowed_imports: list[str],
+    execute: Callable[[str], str | None],
+    messages: list[Message],
+    timeout: float,
+) -> Generator[Event, None, bool]:
+    """Feed one block's result back to the model unless its worker timed out."""
+    yield SignalEvent(Signal.VALIDATION)
+    if reason := validate(source=code, allowed_imports=allowed_imports):
+        tag, result = "code_rejected", reason
+    else:
+        yield SignalEvent(Signal.EXECUTION)
+        tag, result = "execution_result", execute(code)
+    text = result if result is not None else f"Execution timed out after {timeout}s."
+    message = UserMessage(f"<{tag}>\n{text}\n</{tag}>")
+    messages.append(message)
+    yield MessageEvent(message)
+    return result is not None
+
+
 def _run(
     session: Session,
     messages: list[Message],
@@ -255,62 +281,35 @@ def _run(
     allowed_imports: list[str] | None,
     prompt_template: str | Path | None,
     output_extensions: type[BaseModel] | None,
-    referenceable_tables: list[str] | None = None,
-    prompt_extension: str | None = None,
-    timeout: float | None = None,
+    referenceable_tables: list[str] | None,
+    prompt_extension: str | None,
+    timeout: float,
 ) -> Iterator[Event]:
     """Agentic loop body (see :func:`run`)."""
-    # Initialize everything
     groups = list(tools or [])
     tools = flatten_toolsets(groups)
     allowed_imports = ["sqlalchemy"] if allowed_imports is None else allowed_imports
     output_schema = _build_output_schema(output_extensions)
-    namespace = _init_namespace(session, base, tools)
     system_instruction = render(
         base, groups, prompt_template, allowed_imports, referenceable_tables, prompt_extension
     )
     yield SystemInstructionEvent(system_instruction)
     before = serialize(session, base)
 
-    # First call to the model
-    output = yield from _complete(
-        messages, model, system_instruction, output_schema, thinking_effort
-    )
-    code = output.code
-
-    # Note: agent can inline cite tables, we should verify that they are valid (issue 30)
-
-    # Loop until model is over with the task
-    loops = 0
-    while code:
-        if loops >= MAX_LOOPS:
-            yield SignalEvent(Signal.EXCEEDED)
-            break
-        loops += 1
-
-        yield SignalEvent(Signal.VALIDATION)
-        if reason := validate(source=code, allowed_imports=allowed_imports):
-            message = UserMessage(f"<code_rejected>\n{reason}\n</code_rejected>")
-            messages.append(message)
-            yield MessageEvent(message)
+    with worker(session, base, tools, timeout) as execute:
+        for turn in range(MAX_LOOPS + 1):
             output = yield from _complete(
                 messages, model, system_instruction, output_schema, thinking_effort
             )
-            code = output.code
-            continue
+            if not output.code:
+                break
+            if turn == MAX_LOOPS:
+                yield SignalEvent(Signal.EXCEEDED)
+                break
 
-        yield SignalEvent(Signal.EXECUTION)
-        result = execute(source=code, namespace=namespace, timeout=timeout)
-        message = UserMessage(f"<execution_result>\n{result}\n</execution_result>")
-        messages.append(message)
-        yield MessageEvent(message)
-        output = yield from _complete(
-            messages, model, system_instruction, output_schema, thinking_effort
-        )
-        code = output.code
+            if not (yield from _step(output.code, allowed_imports, execute, messages, timeout)):
+                break
 
-    # Only committed work is saved (the prompt tells the agent so); discard the rest.
-    session.rollback()
     after = serialize(session, base)
     if before and after:
         changes = diff(before, after, base)

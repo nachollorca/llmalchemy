@@ -2,7 +2,7 @@
 
 Every **new operation** you want to allow a user to perform on your application's data model means **new logic** (backend) and a **new screen** (frontend). Then, the user has to learn how to perform that particular operation.
 
-`llmalchemy` removes that layer. Hand an LM your ORM schema and a sandboxed Python environment. **The user requests any operation through natural language**. The agent composes its own queries and transformations as code in a single turn.
+`llmalchemy` removes that layer. Hand an LM your ORM schema and a per-run Python subprocess. **The user requests any operation through natural language**. The agent composes its own queries and transformations as code in a single turn.
 
 **You do not need to define a thousand GUIs for each possible action, nor a thousand tools for the LM to leverage** (GET X, POST Y, etc.): the abstraction to freely manipulate the data model already exists: it is SQL. ORM and python add an infinite number of possibilities on top.
 
@@ -16,13 +16,12 @@ Every **new operation** you want to allow a user to perform on your application'
 
 ## Usage
 
-The only thing you need to define upfront is your database schema through an sqlalchemy declarative base:
+Define the schema in an importable module (not `__main__`). The worker imports this module without the API server's environment variables, so keep it free of application startup code.
 
 ```python
-from llmalchemy.agent import run
-from llmalchemy.database import new_session
-from lmdk import UserMessage
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+# schema.py
+from sqlalchemy import ForeignKey, String
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
 class Base(DeclarativeBase): ...
@@ -49,16 +48,19 @@ class Book(Base):
     author_id: Mapped[int] = mapped_column(ForeignKey("authors.id"))
 
     author: Mapped["Author"] = relationship(back_populates="books")
-
-
-model = "mistral:mistral-medium-latest"
 ```
 
 For the minimal run, append the first message to the conversation and simply iterate over the `run` call.
 You will receive `Events` with the messages and code results performed by the agent, together with precise signals indicating the agents loop state (waiting for the LM completion, executing code, etc.). If the agent's code modified the database, a final `DatabaseChangesEvent` reports the net additions, updates and deletions made during the run:
 
 ```python
-session = new_session(Base)  # in-memory SQLite; pass your own session for a real database
+from llmalchemy.agent import run
+from llmalchemy.database import new_session
+from lmdk import UserMessage
+from schema import Base
+
+model = "mistral:mistral-medium-latest"
+session = new_session(Base)
 messages = [UserMessage("Add authors Tolkien and Dhalia de la Cerda, and two books for each.")]
 
 for event in run(session=session, messages=messages, base=Base, model=model):
@@ -80,6 +82,16 @@ DatabaseChangesEvent(changes={'authors': TableChanges(added=[{'id': 1, 'name': '
 ```
 
 `run()` appends the new messages to `messages` in place, so to continue the conversation just append a new `UserMessage` and call `run()` again with the same session.
+
+### Execution isolation
+
+On POSIX, `run()` starts one fresh Python subprocess on the first accepted code block. Variables, ORM instances and uncommitted edits survive between blocks, not between runs. Use a dedicated SQLite session with no pending writes. In-memory databases use a private temporary SQLite file during execution; committed data is copied back on exit. File-backed SQLite sessions use the file directly. Do not share the session or database between concurrent runs. Other database dialects are not supported.
+
+A block timeout (default 30 seconds) ends the run and retains earlier commits. Output is capped at 65,536 characters per block. Exhaust the iterator or call `close()` when stopping early, including on client disconnect.
+
+Tools run in the parent process. Arguments and results must be JSON-compatible, except a direct `session` argument gives the tool a separate connection to **committed** worker data. Commit before calling a tool that needs to see changes. Tools must enforce their own authorization and timeouts; killing the worker cannot interrupt a parent-side tool or undo its side effects.
+
+**This is not a security sandbox.** Subprocesses isolate interpreter state and stdout, not filesystem, network, OS privileges or resource usage. Restrict those separately and validate proposed changes before applying them to a production database.
 
 <details>
 <summary>Custom tools</summary>

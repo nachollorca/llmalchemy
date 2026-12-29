@@ -4,10 +4,18 @@ These tests exercise the full loop (validation, execution, message
 accumulation, signalling) without ever calling a real model.
 """
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
 import pytest
 from lmdk import Message, UserMessage
 from pydantic import BaseModel, Field
+from sqlalchemy import Column, ForeignKey, Table, create_engine
+from sqlalchemy.event import listen
+from sqlalchemy.orm import Session
 
+from llmalchemy import tool
+from llmalchemy._worker import worker
 from llmalchemy.agent import (
     DatabaseChangesEvent,
     MessageEvent,
@@ -16,6 +24,7 @@ from llmalchemy.agent import (
     SystemInstructionEvent,
     run,
 )
+from llmalchemy.database import new_session
 
 
 def _signals(events):
@@ -303,3 +312,139 @@ def test_timeout_is_forwarded_to_execution(base, session, fake_llm):
 
     results = [m.content for m in _messages(events) if isinstance(m, UserMessage)]
     assert any("timed out after 0.1s" in content for content in results)
+    assert len(fake.calls) == 1
+
+
+def test_worker_keeps_orm_objects_without_mutating_parent(base, session, author_cls, fake_llm):
+    fake = fake_llm()
+    fake.reply(code="Author.marker = 42; a = Author(name='draft'); session.add(a); session.flush()")
+    fake.reply(code="a.name = str(Author.marker); session.commit()")
+    fake.reply(message="done")
+    list(run(session, [], base, "fake"))
+    assert session.query(author_cls).one().name == "42"
+    assert not hasattr(author_cls, "marker")
+
+
+def test_blocking_timeout_recovers_only_commits(base, session, author_cls, fake_llm):
+    fake = fake_llm()
+    fake.reply(code="session.add(Author(name='saved')); session.commit()")
+    fake.reply(code="import time; session.add(Author(name='lost')); session.flush(); time.sleep(5)")
+    events = list(run(session, [], base, "fake", timeout=0.5, allowed_imports=["time"]))
+    assert "timed out" in _messages(events)[-1].content
+    assert session.query(author_cls).one().name == "saved"
+    assert isinstance(events[-1], DatabaseChangesEvent)
+
+
+def test_close_recovers_committed_changes(base, session, author_cls, fake_llm):
+    fake_llm().reply(code="session.add(Author(name='saved')); session.commit()")
+    stream = run(session, [], base, "fake")
+    for event in stream:
+        if isinstance(event, MessageEvent) and isinstance(event.message, UserMessage):
+            break
+    stream.close()
+    assert session.query(author_cls).one().name == "saved"
+
+
+def test_output_limit_and_tool_failure_leave_worker_usable(base, session):
+    @tool
+    def broken():
+        raise ValueError("tool failed")
+
+    with worker(session, base, [broken], 5) as execute:
+        assert "tool failed" in execute("broken()")
+        output = execute("print('x' * 100_000)")
+        assert len(output) < 66_000 and output.endswith("[output truncated]")
+        assert execute("print('ok')") == "ok\n"
+
+
+@pytest.mark.parametrize("file_backed", [False, True])
+@pytest.mark.parametrize("begin_listener", [False, True])
+def test_snapshot_read_transaction(
+    base, author_cls, fake_llm, tmp_path, file_backed, begin_listener
+):
+    url = f"sqlite:///{tmp_path / 'run.db'}" if file_backed else "sqlite://"
+    if begin_listener:
+        engine = create_engine(url, connect_args={"isolation_level": None})
+        listen(engine, "begin", lambda conn: conn.exec_driver_sql("BEGIN"))
+    else:
+        engine = create_engine(url, connect_args={"autocommit": False})
+    base.metadata.create_all(engine)
+    fake = fake_llm()
+    fake.reply(code="session.add(Author(name='saved')); session.commit()")
+    fake.reply(message="done")
+    with Session(engine) as session:
+        list(run(session, [], base, "fake"))
+        assert session.query(author_cls).one().name == "saved"
+    engine.dispose()
+
+
+def test_worker_rejects_flushed_writes_without_rollback(base, session, author_cls):
+    session.add(author_cls(name="pending"))
+    session.flush()
+    with (
+        pytest.raises(ValueError, match="pending changes"),
+        worker(session, base, [], 5) as execute,
+    ):
+        execute("pass")
+    assert session.query(author_cls).one().name == "pending"
+    session.rollback()
+    assert session.query(author_cls).count() == 0
+
+
+def test_worker_does_not_overwrite_parent_tool_commit(base, session, author_cls):
+    @tool
+    def save_author():
+        session.add(author_cls(name="parent"))
+        session.commit()
+
+    with (
+        pytest.raises(RuntimeError, match="Original database modified"),
+        worker(session, base, [save_author], 5) as execute,
+    ):
+        execute("session.add(Author(name='worker')); session.commit(); save_author()")
+    assert session.query(author_cls).one().name == "parent"
+
+
+def test_worker_loads_separately_registered_association_table():
+    from tests.fixtures.split_schema import Base, Member
+
+    Table(
+        "membership",
+        Base.metadata,
+        Column("member_id", ForeignKey("members.id"), primary_key=True),
+        Column("team_id", ForeignKey("teams.id"), primary_key=True),
+    )
+    with new_session(Base) as session:
+        with worker(session, Base, [], 5) as execute:
+            output = execute(
+                "session.add(Member(teams=[Team()])); session.commit(); "
+                "print(session.execute(membership.select()).one())"
+            )
+            assert output == "(1, 1)\n"
+        assert session.query(Member).one().teams[0].id == 1
+
+
+def test_invalid_worker_schema_does_not_replace_original(base, seeded_session, author_cls):
+    with (
+        pytest.raises(RuntimeError, match="original left unchanged"),
+        worker(seeded_session, base, [], 5) as execute,
+    ):
+        execute("Author.__table__.drop(session.get_bind())")
+    assert seeded_session.query(author_cls).count() == 2
+
+
+def test_concurrent_output_and_parent_closures_are_isolated(base):
+    barrier = Barrier(2)
+
+    def execute(label):
+        @tool
+        def sync():
+            print("parent output")
+            barrier.wait(timeout=5)
+            return label
+
+        with new_session(base) as session, worker(session, base, [sync], 10) as execute_block:
+            return execute_block("print(sync())")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(execute, ["A", "B"])) == ["A\n", "B\n"]

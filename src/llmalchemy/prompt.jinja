@@ -24,6 +24,7 @@ Your namespace is pre-loaded with `session` and every class and association tabl
 The tools below (pre-built python functions) are also loaded in the namespace.
 You can use them at your discretion. Bold entries group related tools; the indented bullets under them are the tools you call.
 Only the first docstring paragraph is shown in this list.
+Pass JSON-compatible arguments or `session` directly. A tool receives its own database connection and can only see committed changes, not pending edits or flushed rows.
 Tool return values reach you only through stdout: a bare call prints nothing. **Use `print(disclose(name))` to discover a tool's full signature before calling it for the first time**, and `print(tool(...))` to inspect its result.
 
 {{ TOOLS }}

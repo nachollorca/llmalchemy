@@ -1,4 +1,4 @@
-"""Contains the logic for the sandboxed python env on which to run the agent requested code.
+"""Validation and output capture for generated Python (not a security sandbox).
 
 HuggingFace has a very nice reference for further ideas:
 https://github.com/huggingface/smolagents/blob/main/src/smolagents/local_python_executor.py
@@ -125,6 +125,30 @@ def validate(source: str, allowed_imports: list[str]) -> str:
     return reason
 
 
+_OUTPUT_LIMIT = 64 * 1024
+
+
+class _Output(io.StringIO):
+    def write(self, text: str) -> int:
+        super().write(text[: max(0, _OUTPUT_LIMIT + 1 - self.tell())])
+        return len(text)
+
+
+def _capture(source: str, namespace: dict) -> str:
+    buf = _Output()
+    try:
+        with contextlib.redirect_stdout(buf):
+            exec(compile(source, "<agent>", "exec"), namespace)
+        result = buf.getvalue()
+    except Exception:
+        result = traceback.format_exc(limit=20)
+    if len(result) > _OUTPUT_LIMIT:
+        return result[:_OUTPUT_LIMIT] + "\n[output truncated]"
+    return (
+        result or "Code executed successfully but produced no stdout. To see a value use print()."
+    )
+
+
 class _Timeout(BaseException):
     """Deadline escape hatch; BaseException so the model's `except Exception` can't eat it."""
 
@@ -148,7 +172,6 @@ def execute(source: str, namespace: dict, timeout: float | None = None) -> str:
         A string with stdout output, a traceback, or a status message.
     """
     timeout = 30.0 if timeout is None else timeout
-    buf = io.StringIO()
     deadline = time.monotonic() + timeout
 
     def trace(frame, event, arg):
@@ -163,18 +186,11 @@ def execute(source: str, namespace: dict, timeout: float | None = None) -> str:
     previous_trace = sys.gettrace()  # e.g. a coverage/debugger hook — restore it
     sys.settrace(trace)
     try:
-        compiled = compile(source, "<agent>", "exec")
-        with contextlib.redirect_stdout(buf):
-            exec(compiled, namespace)
+        result = _capture(source, namespace)
         if time.monotonic() > deadline:
             raise _Timeout
-        return (
-            buf.getvalue()
-            or "Code executed successfully but produced no stdout. To see a value use print()."
-        )
+        return result
     except _Timeout:
         return f"Execution timed out after {timeout}s."
-    except Exception:
-        return traceback.format_exc()
     finally:
         sys.settrace(previous_trace)
