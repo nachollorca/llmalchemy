@@ -106,17 +106,41 @@ def _call_tool(sock, tools, engine, name, args, kwargs):
         _send(sock, [False, f"{type(exc).__name__}: {exc}"])
 
 
+def _pending_changes(session, db):
+    if session.new or session.dirty or session.deleted or session.in_nested_transaction():
+        return True
+    if not db.in_transaction:
+        return False
+
+    # SQLite can back up a reader, but returns BUSY for its own write transaction.
+    # Stop after one page, before sqlite3 retries BUSY or copies the entire database.
+    def probe(status, remaining, total):
+        raise StopIteration(status)
+
+    with closing(sqlite3.connect(":memory:")) as scratch:
+        # ROLLBACK affects attached databases too, not just main.
+        for _, name, _ in db.execute("PRAGMA database_list").fetchall():
+            try:
+                db.backup(scratch, name=name, pages=1, progress=probe)
+            except StopIteration as result:
+                if result.value not in (sqlite3.SQLITE_OK, sqlite3.SQLITE_DONE):
+                    return True
+    return False
+
+
 @contextmanager
 def _database(session):
     """Use a journaled copy for memory databases so even SIGKILL preserves commits."""
     if session.get_bind().dialect.name != "sqlite":
         raise ValueError("Agent execution requires a dedicated SQLite session")
     db = session.connection().connection.driver_connection
-    if db.in_transaction or session.new or session.dirty or session.deleted:
+    if _pending_changes(session, db):
         raise ValueError("Commit or roll back pending changes before running the agent")
     fk = db.execute("PRAGMA foreign_keys").fetchone()[0]
     filename = db.execute("PRAGMA database_list").fetchone()[2]
     if filename:
+        if db.in_transaction:
+            session.rollback()  # Release the snapshot's read lock before the worker writes.
         try:
             yield filename, fk
         finally:
@@ -131,7 +155,7 @@ def _database(session):
         try:
             yield path, fk
         finally:
-            if db.total_changes != changes or db.in_transaction:
+            if db.total_changes != changes or _pending_changes(session, db):
                 raise RuntimeError(
                     "Original database modified during agent execution; worker changes discarded"
                 )
@@ -142,7 +166,16 @@ def _database(session):
                     or copy.execute(schema).fetchall() != db.execute(schema).fetchall()
                 ):
                     raise RuntimeError("Invalid worker database; original left unchanged")
-                copy.backup(db)
+                # Backup needs an idle destination. Restore the driver's transaction
+                # even for autocommit=False, where db.rollback() immediately opens one.
+                reader = db.in_transaction
+                if reader:
+                    db.execute("ROLLBACK")
+                try:
+                    copy.backup(db)
+                finally:
+                    if reader:
+                        db.execute("BEGIN")
             session.expire_all()
 
 

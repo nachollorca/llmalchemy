@@ -10,6 +10,9 @@ from threading import Barrier
 import pytest
 from lmdk import Message, UserMessage
 from pydantic import BaseModel, Field
+from sqlalchemy import create_engine
+from sqlalchemy.event import listen
+from sqlalchemy.orm import Session
 
 from llmalchemy import tool
 from llmalchemy._worker import worker
@@ -352,6 +355,40 @@ def test_output_limit_and_tool_failure_leave_worker_usable(base, session):
         output = execute("print('x' * 100_000)")
         assert len(output) < 66_000 and output.endswith("[output truncated]")
         assert execute("print('ok')") == "ok\n"
+
+
+@pytest.mark.parametrize("file_backed", [False, True])
+@pytest.mark.parametrize("begin_listener", [False, True])
+def test_snapshot_read_transaction(
+    base, author_cls, fake_llm, tmp_path, file_backed, begin_listener
+):
+    url = f"sqlite:///{tmp_path / 'run.db'}" if file_backed else "sqlite://"
+    if begin_listener:
+        engine = create_engine(url, connect_args={"isolation_level": None})
+        listen(engine, "begin", lambda conn: conn.exec_driver_sql("BEGIN"))
+    else:
+        engine = create_engine(url, connect_args={"autocommit": False})
+    base.metadata.create_all(engine)
+    fake = fake_llm()
+    fake.reply(code="session.add(Author(name='saved')); session.commit()")
+    fake.reply(message="done")
+    with Session(engine) as session:
+        list(run(session, [], base, "fake"))
+        assert session.query(author_cls).one().name == "saved"
+    engine.dispose()
+
+
+def test_worker_rejects_flushed_writes_without_rollback(base, session, author_cls):
+    session.add(author_cls(name="pending"))
+    session.flush()
+    with (
+        pytest.raises(ValueError, match="pending changes"),
+        worker(session, base, [], 5) as execute,
+    ):
+        execute("pass")
+    assert session.query(author_cls).one().name == "pending"
+    session.rollback()
+    assert session.query(author_cls).count() == 0
 
 
 def test_worker_does_not_overwrite_parent_tool_commit(base, session, author_cls):
