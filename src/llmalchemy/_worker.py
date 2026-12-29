@@ -78,11 +78,16 @@ def main():
     from .agent import _init_namespace
 
     with socket.socket(fileno=int(sys.argv[1])) as sock:
-        path, fk, module, name, modules, specs = _receive(sock)
+        path, fk, module, name, modules, tables, specs = _receive(sock)
         base = getattr(import_module(module), name)
         for model_module in modules:
             import_module(model_module)
-        with Session(_engine(path, fk)) as session:
+        engine = _engine(path, fk)
+        # Standalone association tables may be registered outside the model modules.
+        missing = set(tables).difference(base.metadata.tables)
+        if missing:
+            base.metadata.reflect(bind=engine, only=missing)
+        with Session(engine) as session:
             tools = [_proxy(sock, session, *spec) for spec in specs]
             namespace = _init_namespace(session, base, tools)
             _send(sock, "ready")
@@ -238,7 +243,8 @@ def _process(session, base, tools, timeout):
 
         try:
             parent.settimeout(30)
-            _send(parent, [path, fk, base.__module__, base.__name__, modules, specs])
+            tables = list(base.metadata.tables)
+            _send(parent, [path, fk, base.__module__, base.__name__, modules, tables, specs])
             if _receive(parent, time.monotonic() + 30) != "ready":
                 raise RuntimeError("Worker initialization failed")
             yield execute

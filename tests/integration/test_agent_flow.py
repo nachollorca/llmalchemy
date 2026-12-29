@@ -10,7 +10,7 @@ from threading import Barrier
 import pytest
 from lmdk import Message, UserMessage
 from pydantic import BaseModel, Field
-from sqlalchemy import create_engine
+from sqlalchemy import Column, ForeignKey, Table, create_engine
 from sqlalchemy.event import listen
 from sqlalchemy.orm import Session
 
@@ -403,6 +403,25 @@ def test_worker_does_not_overwrite_parent_tool_commit(base, session, author_cls)
     ):
         execute("session.add(Author(name='worker')); session.commit(); save_author()")
     assert session.query(author_cls).one().name == "parent"
+
+
+def test_worker_loads_separately_registered_association_table():
+    from tests.fixtures.split_schema import Base, Member
+
+    Table(
+        "membership",
+        Base.metadata,
+        Column("member_id", ForeignKey("members.id"), primary_key=True),
+        Column("team_id", ForeignKey("teams.id"), primary_key=True),
+    )
+    with new_session(Base) as session:
+        with worker(session, Base, [], 5) as execute:
+            output = execute(
+                "session.add(Member(teams=[Team()])); session.commit(); "
+                "print(session.execute(membership.select()).one())"
+            )
+            assert output == "(1, 1)\n"
+        assert session.query(Member).one().teams[0].id == 1
 
 
 def test_invalid_worker_schema_does_not_replace_original(base, seeded_session, author_cls):
