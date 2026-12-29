@@ -354,6 +354,20 @@ def test_output_limit_and_tool_failure_leave_worker_usable(base, session):
         assert execute("print('ok')") == "ok\n"
 
 
+def test_worker_does_not_overwrite_parent_tool_commit(base, session, author_cls):
+    @tool
+    def save_author():
+        session.add(author_cls(name="parent"))
+        session.commit()
+
+    with (
+        pytest.raises(RuntimeError, match="Original database modified"),
+        worker(session, base, [save_author], 5) as execute,
+    ):
+        execute("session.add(Author(name='worker')); session.commit(); save_author()")
+    assert session.query(author_cls).one().name == "parent"
+
+
 def test_invalid_worker_schema_does_not_replace_original(base, seeded_session, author_cls):
     with (
         pytest.raises(RuntimeError, match="original left unchanged"),

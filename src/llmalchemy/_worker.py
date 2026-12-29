@@ -127,9 +127,14 @@ def _database(session):
         path = str(Path(directory) / "run.sqlite")
         with closing(sqlite3.connect(path)) as copy:
             db.backup(copy)
+        changes = db.total_changes
         try:
             yield path, fk
         finally:
+            if db.total_changes != changes or db.in_transaction:
+                raise RuntimeError(
+                    "Original database modified during agent execution; worker changes discarded"
+                )
             with closing(sqlite3.connect(f"{Path(path).as_uri()}?mode=rw", uri=True)) as copy:
                 copy.execute("PRAGMA trusted_schema=OFF")
                 if (
